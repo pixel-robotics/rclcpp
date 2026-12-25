@@ -63,6 +63,21 @@ ClockThreadMode clock_thread_mode()
   return mode;
 }
 
+// Executor that can tell whether it has dropped the entities of the callback groups removed so far.
+class ClockExecutor : public rclcpp::executors::SingleThreadedExecutor
+{
+public:
+  using SingleThreadedExecutor::SingleThreadedExecutor;
+
+  // The spinning thread collects its entities anew, under mutex_, when entities_need_rebuild_ is
+  // set, which remove_callback_group() does. It holds no entity across a collection.
+  bool removals_applied()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return !entities_need_rebuild_.load() || !spinning.load();
+  }
+};
+
 // The executor and thread of RCLCPP_USE_CLOCK_THREAD=shared, one per context, alive while a node
 // of the context uses it.
 class SharedClockExecutor
@@ -86,7 +101,7 @@ public:
   {
     rclcpp::ExecutorOptions options;
     options.context = context;
-    executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>(options);
+    executor_ = std::make_shared<ClockExecutor>(options);
     thread_ = std::thread([this]() {executor_->spin();});
   }
 
@@ -107,13 +122,25 @@ public:
     executor_->add_callback_group(group, node);
   }
 
+  // Returns once the clock thread neither runs a callback of the group nor holds a reference to
+  // its entities, like joining the thread of a node. Otherwise the clock thread drops the last
+  // reference to the /clock subscription and finalizes it while the caller's thread finalizes the
+  // rest of the node. Both change the node's type cache in rcl, which has no lock: a type
+  // description is destroyed twice and rosidl ends the process ("string capacity was zero for
+  // allocated data").
   void remove(const rclcpp::CallbackGroup::SharedPtr & group)
   {
     executor_->remove_callback_group(group);
+    if (thread_.get_id() == std::this_thread::get_id()) {
+      return;
+    }
+    while (!executor_->removals_applied()) {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
   }
 
 private:
-  rclcpp::executors::SingleThreadedExecutor::SharedPtr executor_;
+  std::shared_ptr<ClockExecutor> executor_;
   std::thread thread_;
 };
 }  // namespace
@@ -555,7 +582,7 @@ private:
       if (param.get_name() != "use_sim_time" || param.get_type() != rclcpp::PARAMETER_BOOL) {
         continue;
       }
-      std::lock_guard<std::mutex> guard(node_base_lock_);
+      std::unique_lock<std::mutex> guard(node_base_lock_);
       if (node_base_ == nullptr) {
         return;
       }
@@ -565,6 +592,8 @@ private:
         create_clock_sub(false);
       } else {
         parameter_state_ = SET_FALSE;
+        // destroy_clock_sub() waits for the clock thread, whose callback takes this lock.
+        guard.unlock();
         destroy_clock_sub();
         clocks_state_.disable_ros_time();
       }

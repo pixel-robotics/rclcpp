@@ -442,6 +442,13 @@ if(TARGET test_time_source)
   target_link_libraries(test_time_source ${PROJECT_NAME} rcl::rcl)
 endif()
 
+ament_add_gtest(test_time_source_shared_clock_thread test_time_source_shared_clock_thread.cpp
+  APPEND_LIBRARY_DIRS "${append_library_dirs}"
+  ENV RCLCPP_USE_CLOCK_THREAD=shared)
+if(TARGET test_time_source_shared_clock_thread)
+  target_link_libraries(test_time_source_shared_clock_thread ${PROJECT_NAME} rcl::rcl)
+endif()
+
 ament_add_gtest(test_utilities test_utilities.cpp
   APPEND_LIBRARY_DIRS "${append_library_dirs}")
 if(TARGET test_utilities)
